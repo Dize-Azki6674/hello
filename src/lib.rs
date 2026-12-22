@@ -1,23 +1,21 @@
-use std::{sync::{Arc, Mutex, mpsc}, thread};
+pub mod message;
+mod collector;
+mod worker;
 
-pub struct ThreadPool {
+use std::{sync::mpsc};
+
+use worker::{Job, JobReceiver, Worker};
+use message::Message;
+use collector::Collector;
+
+// スレッドプールは Worker の集合 + 送信機 + コレクタになるべき
+pub struct ThreadPool<T: Send> {
     workers: Vec<Worker>,
-    sender: mpsc::Sender<Message>,
+    collector: Collector<T>,
+    job_sender: mpsc::Sender<Message<Job<T>>>,
 }
 
-trait FnBox {
-    fn call_box(self: Box<Self>);
-}
-
-impl<F: FnOnce()> FnBox for F {
-    fn call_box(self: Box<Self>) {
-        (*self)()
-    }
-}
-
-type Job = Box<dyn FnBox + Send + 'static>;
-
-impl ThreadPool {
+impl<T: Send + 'static> ThreadPool<T> {
     /// 新しい ThreadPool を作成する
     /// 
     /// size: プールのスレッド数
@@ -25,88 +23,68 @@ impl ThreadPool {
     /// # Panics
     /// 
     /// size == 0 で `new` 関数はパニックする
-    pub fn new(size: usize) -> ThreadPool {
+    pub fn new(size: usize) -> ThreadPool<T> {
         assert_ne!(size, 0, "Number of threads must be larger than 0");
 
-        let (sender, receiver) = mpsc::channel();
+        let (job_sender, job_receiver) = mpsc::channel();
+        let (res_sender, collector) = Collector::new();
 
-        let receiver = Arc::new(Mutex::new(receiver));
+        let job_receiver = JobReceiver::new(job_receiver);
 
         let mut workers = Vec::with_capacity(size);
 
         for id in 0..size {
-            workers.push(Worker::new(id, Arc::clone(&receiver)));
+            workers.push(Worker::new(
+                id,
+                JobReceiver::clone(&job_receiver),
+                res_sender.clone()
+            ));
         }
 
-        ThreadPool {
-            workers,
-            sender
-        }
+        ThreadPool { workers, job_sender, collector }
+
     }
 
-    pub fn execute<F>(&self, f: F)
-        where F: FnOnce() + Send + 'static
+    pub fn execute<F>(&self, f: F) -> Result<(), mpsc::SendError<Message<Job<T>>>>
+        where F: FnOnce() -> T + Send + 'static
     {
         let job = Box::new(f);
-
-        self.sender.send(Message::NewJob(job)).unwrap();
+        self.job_sender.send(Message::Some(job))
     }
+
 }
 
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
+impl <T: Send> ThreadPool<T> {
+    pub fn terminate(&mut self) -> Option<Vec<T>> {
+        if self.workers.iter().all(|w| w.thread.is_none()) {
+            return None;
+        }
         println!("Sending terminate message to all workers.");
 
-        for _ in &mut self.workers {
-            self.sender.send(Message::Terminate).unwrap();
+        for worker in &mut self.workers {
+            if let Err(_) = self.job_sender.send(Message::Terminate) {
+                println!("Worker {} has already left for some reason", worker.id);
+            }
         }
 
         println!("Shutting down all workers...");
         
         for worker in &mut self.workers {
-            println!("Shutting down worker {}", worker.id);
+            println!("Shutting down worker {}...", worker.id);
 
             if let Some(thread) = worker.thread.take() {
-                thread.join().unwrap();
+                if let Err(_) = thread.join() {
+                    println!("Worker {} had left by crash!", worker.id)
+                };
             }
         }
+
+        Some(self.collector.terminate())
     }
 }
 
-struct Worker {
-    id: usize,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Worker {
-    fn new(id: usize, receiver: Arc<Mutex<mpsc::Receiver<Message>>>) -> Worker {
-        let thread = thread::spawn(move || {
-            loop {
-                let message = receiver.lock().unwrap().recv().unwrap();
-
-                match message {
-                    Message::NewJob(job) => {
-                        println!("Worker {} got a job; Executing...", id);
-
-                        job.call_box();
-                    },
-
-                    Message::Terminate => {
-                        println!("Worker {} was told to terminate.", id);
-                        break;
-                    }
-                }
-            }
-        });
-
-        Worker {
-            id,
-            thread: Some(thread)
-        }
+impl<T: Send> Drop for ThreadPool<T> {
+    fn drop(&mut self) {
+        self.terminate();
     }
-}
-
-enum Message {
-    NewJob(Job),
-    Terminate,
 }
